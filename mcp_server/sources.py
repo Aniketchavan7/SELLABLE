@@ -62,6 +62,20 @@ def add(products, sku, name, category, price, stock, label=None, secrets=()):
                          price_paise=int(amount), floor_paise=int(amount), ceiling_paise=int(amount))
 
 
+# Accepts plain digits, international 3-digit grouping (129,999), or Indian grouping (1,29,999),
+# with an optional leading ₹ and decimal fraction. Misplaced commas (1,2 / 12,99 / 1,299,00) fail.
+_CSV_INR_RE = re.compile(
+    r"^(?:₹\s*)?(?P<num>(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,2}(?:,[0-9]{2})*,[0-9]{3})(?:\.[0-9]+)?)$"
+)
+
+
+def _parse_csv_price_inr(raw_price: str, label: str) -> str:
+    match = _CSV_INR_RE.fullmatch(raw_price)
+    if not match:
+        raise ValueError(f"{label}: invalid price")
+    return match.group("num").replace(",", "")
+
+
 def local(path):
     products = {}
     with open(path, encoding="utf-8-sig", newline="") as f:
@@ -79,17 +93,18 @@ def local(path):
         for row in reader:
             if None in row or not re.fullmatch(r"[0-9]{1,12}", row["stock"] or ""):
                 raise ValueError(f"Invalid CSV row {reader.line_num}")
+            label = f"row {reader.line_num}"
             if use_inr:
                 raw_price = (row["price_inr"] or "").strip()
                 if not raw_price:
                     raise ValueError(f"Invalid CSV row {reader.line_num}")
-                price = raw_price
+                price = _parse_csv_price_inr(raw_price, label)
             else:
                 if not re.fullmatch(r"[0-9]{1,12}", row["price_paise"] or ""):
                     raise ValueError(f"Invalid CSV row {reader.line_num}")
                 price = Decimal(row["price_paise"]) / 100
             add(products, row["sku"], row["name"], row["category"],
-                price, int(row["stock"]), label=f"row {reader.line_num}")
+                price, int(row["stock"]), label=label)
     return products
 
 
