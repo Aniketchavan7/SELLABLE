@@ -5,7 +5,8 @@ import asyncio
 import itertools
 import json
 from asyncio import StreamReader, open_connection
-from urllib.parse import urlsplit
+from urllib.error import HTTPError
+from urllib.parse import SplitResult, urlsplit
 from urllib.request import Request, build_opener
 
 from mcp_server.sources import NoRedirect
@@ -15,6 +16,15 @@ DEFAULT_HTTP_PORT = 80
 DEFAULT_TIMEOUT = 15
 MAX_HEADER_BYTES = 65536
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+
+
+def _validate_endpoint(token: str, url: str) -> SplitResult:
+    u = urlsplit(url)
+    if (not token or not token.isascii() or any(ord(c) < 32 or ord(c) == 127 for c in token)
+            or u.scheme != "http" or u.hostname != "127.0.0.1"
+            or u.username or u.path != "/mcp"):
+        raise ValueError("Provide a private loopback merchant endpoint and an agent token")
+    return u
 
 
 def _message(obj: object, key: str) -> str | None:
@@ -47,11 +57,7 @@ def _merchant_result(response: object, request_id: int | None) -> dict:
 
 class AsyncClient:
     def __init__(self, token: str, url: str = DEFAULT_MCP_URL) -> None:
-        self.u = urlsplit(url)
-        if (not token or not token.isascii() or any(ord(c) < 32 or ord(c) == 127 for c in token)
-                or self.u.scheme != "http" or self.u.hostname != "127.0.0.1"
-                or self.u.username or self.u.path != "/mcp"):
-            raise ValueError("Provide a private loopback merchant endpoint and an agent token")
+        self.u = _validate_endpoint(token, url)
         self._port = self.u.port if self.u.port is not None else DEFAULT_HTTP_PORT
         self.url = url
         self._token = token
@@ -194,9 +200,7 @@ class AsyncClient:
 
 class Client:
     def __init__(self, token: str, url: str = DEFAULT_MCP_URL):
-        u = urlsplit(url)
-        if not token or u.scheme != "http" or u.hostname != "127.0.0.1" or u.username or u.path != "/mcp":
-            raise ValueError("Provide a private loopback merchant endpoint and an agent token")
+        _validate_endpoint(token, url)
         self.url = url
         self._token = token
         self._ids = itertools.count(1)
@@ -211,10 +215,17 @@ class Client:
         req = Request(self.url, data=json.dumps(payload).encode(), headers={
             "Authorization": "Bearer " + self._token, "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream"})
-        with build_opener(NoRedirect).open(req, timeout=DEFAULT_TIMEOUT) as r:
-            if notify:
-                return
-            result = json.load(r)
+        try:
+            with build_opener(NoRedirect).open(req, timeout=DEFAULT_TIMEOUT) as r:
+                if not 200 <= r.status < 300:
+                    raise RuntimeError(f"Merchant returned HTTP {r.status}")
+                if notify:
+                    return
+                result = json.load(r)
+        except HTTPError as exc:
+            raise RuntimeError(f"Merchant returned HTTP {exc.code}") from None
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise RuntimeError("Invalid merchant response") from exc
         return _merchant_result(result, payload["id"])
 
     def call(self, name: str, **arguments) -> dict:

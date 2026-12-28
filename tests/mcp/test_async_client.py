@@ -5,24 +5,37 @@ from pathlib import Path
 import pytest
 
 from examples.merchant_check import AGENT, review, service
-from mcp_server.client import AsyncClient
+from mcp_server.client import AsyncClient, Client
 
 
+@pytest.mark.parametrize("client_cls", [Client, AsyncClient])
 @pytest.mark.parametrize("url", [
     "https://127.0.0.1:8795/mcp",
     "http://localhost:8795/mcp",
     "http://127.0.0.1:8795/other",
     "http://user@127.0.0.1:8795/mcp",
 ])
-def test_async_client_rejects_non_private_endpoints(url):
-    with pytest.raises(ValueError):
-        AsyncClient("token", url)
+def test_clients_reject_non_private_endpoints(client_cls, url):
+    with pytest.raises(ValueError) as exc_info:
+        client_cls("s3cret-token", url)
+    assert "s3cret-token" not in str(exc_info.value)
 
 
-@pytest.mark.parametrize("token", ["", "token\r\nInjected: yes", "token\n", "é"])
-def test_async_client_rejects_invalid_tokens(token):
-    with pytest.raises(ValueError):
-        AsyncClient(token)
+@pytest.mark.parametrize("client_cls", [Client, AsyncClient])
+@pytest.mark.parametrize("token", [
+    "",
+    "secret\r\nInjected: yes",
+    "secret\nline2",
+    "é",
+    "secret₹token",
+    "secret\x7ftoken",
+])
+def test_clients_reject_invalid_tokens_without_leaking(client_cls, token):
+    with pytest.raises(ValueError, match="Provide a private loopback merchant endpoint and an agent token") as exc_info:
+        client_cls(token, "http://127.0.0.1:1/mcp")
+    if token:
+        assert token not in str(exc_info.value)
+        assert "secret" not in str(exc_info.value)
 
 
 def test_async_basket_and_tool_helpers(tmp_path):
@@ -154,3 +167,17 @@ def test_json_rpc_errors_are_rejected(response, message):
             await client._response(reader, 1, False)
 
     asyncio.run(run())
+
+
+def test_clients_raise_same_runtime_error_on_wrong_token(tmp_path):
+    catalog = Path(__file__).resolve().parents[2] / "examples" / "shop.csv"
+    bad_token = "wrong-agent-token-xyz"
+    with service(str(tmp_path), "csv", str(catalog)) as (url, _):
+        endpoint = url + "/mcp"
+        with pytest.raises(RuntimeError, match="^Merchant returned HTTP 401$") as sync_exc:
+            Client(bad_token, endpoint)
+        assert bad_token not in str(sync_exc.value)
+
+        with pytest.raises(RuntimeError, match="^Merchant returned HTTP 401$") as async_exc:
+            asyncio.run(AsyncClient(bad_token, endpoint).missions())
+        assert bad_token not in str(async_exc.value)
