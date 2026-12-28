@@ -441,3 +441,107 @@ def test_public_sandbox_does_not_require_token(tmp_path):
         _init(s)
     finally:
         s.close()
+
+
+@pytest.mark.parametrize(("host", "expected"), [
+    ("127.0.0.1", True),
+    ("127.0.0.2", True),
+    ("127.255.255.254", True),
+    ("::1", True),
+    ("0:0:0:0:0:0:0:1", True),
+    ("localhost", True),
+    ("LOCALHOST", True),
+    ("0.0.0.0", False),
+    ("::", False),
+    ("192.168.1.5", False),
+    ("10.0.0.1", False),
+    ("example.com", False),
+    ("localhost.example.com", False),
+    ("", False),
+])
+def test_is_loopback_host_fails_closed(host, expected):
+    from mcp_server.http_server import _is_loopback_host
+
+    assert _is_loopback_host(host) is expected
+
+
+@pytest.mark.parametrize(("host", "expected"), [
+    ("::1", "[::1]"),
+    ("::", "[::]"),
+    ("127.0.0.1", "127.0.0.1"),
+    ("127.0.0.2", "127.0.0.2"),
+    ("localhost", "localhost"),
+])
+def test_format_host_brackets_ipv6_literals(host, expected):
+    from mcp_server.http_server import _format_host
+
+    assert _format_host(host) == expected
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.5", "example.com"])
+def test_non_loopback_hosts_still_require_token(tmp_path, host):
+    result = _serve(tmp_path, "--host", host, env={"SELLABLE_MCP_TOKEN": ""})
+    assert result.returncode == 1
+    assert "32+ ASCII characters" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def _free_port_for(host: str, family: socket.AddressFamily) -> int:
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as s:
+            s.bind((host, 0))
+            return s.getsockname()[1]
+    except OSError as exc:
+        pytest.skip(f"cannot bind {host} on this machine: {exc}")
+
+
+def _start_and_check_loopback(tmp_path: Path, host: str, family: socket.AddressFamily) -> None:
+    port = _free_port_for(host, family)
+    display_host = f"[{host}]" if family == socket.AF_INET6 else host
+    base = f"http://{display_host}:{port}"
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(ROOT),
+        "SELLABLE_MCP_QUIET": "1",
+        "SELLABLE_HOME": str(tmp_path / "private"),
+        "SELLABLE_MCP_TOKEN": "",
+    }
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "mcp_server.server", "serve", "--http",
+         "--host", host, "--port", str(port)],
+        cwd=ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    try:
+        for _ in range(100):
+            if proc.poll() is not None:
+                raise AssertionError(f"server exited early: {proc.stderr.read()}")
+            try:
+                with urllib.request.urlopen(base + "/health", timeout=1) as resp:
+                    assert resp.status == 200
+                    assert json.loads(resp.read())["ok"] is True
+                break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            raise AssertionError(f"server on {base} did not start")
+        banner = proc.stdout.readline()
+        assert f"http://{display_host}:{port}/mcp" in banner
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+def test_loopback_ipv4_127_0_0_2_starts_without_token(tmp_path):
+    _start_and_check_loopback(tmp_path, "127.0.0.2", socket.AF_INET)
+
+
+def test_loopback_ipv6_starts_without_token_and_prints_bracketed_url(tmp_path):
+    if not socket.has_ipv6:
+        pytest.skip("IPv6 not supported by Python build")
+    _start_and_check_loopback(tmp_path, "::1", socket.AF_INET6)
+

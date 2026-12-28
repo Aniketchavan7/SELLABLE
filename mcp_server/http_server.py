@@ -21,6 +21,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import tempfile
 import threading
 import time
@@ -376,29 +377,57 @@ def landing(host: str, sandbox: bool) -> str:
                 .replace("{{MODE}}", mode).replace("{{SANDBOX}}", "true" if sandbox else "false"))
 
 
+class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
+def _is_loopback_host(host: str) -> bool:
+    """True only for localhost and IPv4/IPv6 loopback literals; fail closed otherwise."""
+    if host.lower() == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return addr.is_loopback
+
+
+def _is_ipv6_host(host: str) -> bool:
+    try:
+        return isinstance(ipaddress.ip_address(host), ipaddress.IPv6Address)
+    except ValueError:
+        return False
+
+
+def _format_host(host: str) -> str:
+    return f"[{host}]" if _is_ipv6_host(host) else host
+
+
 def run(host: str = "127.0.0.1", port: int = 8765, sandbox: bool = False) -> None:
     Handler.sandbox = sandbox
     Handler.token = os.environ.get("SELLABLE_MCP_TOKEN", "")
     # Without a token, the Origin header is all that separates the user from any website they visit.
     default = "*" if sandbox or Handler.token else ""
     Handler.origins = tuple(o.strip() for o in os.environ.get("SELLABLE_ALLOWED_ORIGINS", default).split(",") if o.strip())
-    if not sandbox and host not in ("127.0.0.1", "localhost"):
+    if not sandbox and not _is_loopback_host(host):
         if len(Handler.token) < 32 or not Handler.token.isascii():
             raise SystemExit(
                 "Refusing to expose your private missions without a valid token. "
-                 "Set SELLABLE_MCP_TOKEN (32+ ASCII characters; "
-                 "generate one with openssl rand -hex 24), "
-                 "bind to 127.0.0.1, or use --sandbox."
-        )
+                "Set SELLABLE_MCP_TOKEN (32+ ASCII characters; "
+                "generate one with openssl rand -hex 24), "
+                "bind to 127.0.0.1, or use --sandbox."
+            )
     if sandbox:
         core.INSTRUCTIONS = (core.INSTRUCTIONS + " This is a public sandbox: the mission was signed "
                              "for this session by the person who configured the server URL, and "
                              "payments are simulated.")
+    server_cls = _IPv6ThreadingHTTPServer if _is_ipv6_host(host) else ThreadingHTTPServer
+    display_host = _format_host(host)
     try:
-        httpd = ThreadingHTTPServer((host, port), Handler)
+        httpd = server_cls((host, port), Handler)
     except (OSError, OverflowError) as error:
-        raise SystemExit(f"cannot listen on {host}:{port}: {getattr(error, 'strerror', None) or error}")
-    print(f"sellable-mcp: Streamable HTTP on http://{host}:{port}/mcp "
+        raise SystemExit(f"cannot listen on {display_host}:{port}: {getattr(error, 'strerror', None) or error}")
+    print(f"sellable-mcp: Streamable HTTP on http://{display_host}:{port}/mcp "
           f"({'sandbox' if sandbox else 'private'})", flush=True)
     try:
         httpd.serve_forever()
