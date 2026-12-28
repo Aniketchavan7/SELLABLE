@@ -174,6 +174,8 @@ def test_local_import_csv_missing_price_mentions_price_inr(tmp_path: Path):
     ("₹ 1,299.25", 129925),
     ("₹10", 1000),
     ("1299", 129900),
+    (".50", 50),
+    ("१२९९", 129900),
 ])
 def test_local_import_csv_price_inr_accepts_rupee_and_valid_commas(
     tmp_path: Path, raw_price: str, expected_paise: int
@@ -198,6 +200,10 @@ def test_local_import_csv_price_inr_accepts_rupee_and_valid_commas(
     ",1299",
     "1299,",
     "1,,299",
+    "0,500",
+    "₹0,299",
+    "01,299",
+    "0,00,500",
     "0",
     "-10",
     "-1,299",

@@ -64,12 +64,15 @@ def add(products, sku, name, category, price, stock, label=None, secrets=()):
 
 # Accepts plain digits, international 3-digit grouping (129,999), or Indian grouping (1,29,999),
 # with an optional leading ₹ and decimal fraction. Misplaced commas (1,2 / 12,99 / 1,299,00) fail.
+# A grouped number cannot start with 0, so a decimal comma such as 0,500 is not read as 500.
 _CSV_INR_RE = re.compile(
-    r"^(?:₹\s*)?(?P<num>(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,2}(?:,[0-9]{2})*,[0-9]{3})(?:\.[0-9]+)?)$"
+    r"^(?:₹\s*)?(?P<num>(?:[0-9]+|[1-9][0-9]{0,2}(?:,[0-9]{3})+|[1-9][0-9]?(?:,[0-9]{2})*,[0-9]{3})(?:\.[0-9]+)?)$"
 )
 
 
 def _parse_csv_price_inr(raw_price: str, label: str) -> str:
+    if "," not in raw_price and "₹" not in raw_price:
+        return raw_price  # add() checks plain numbers
     match = _CSV_INR_RE.fullmatch(raw_price)
     if not match:
         raise ValueError(f"{label}: invalid price")
