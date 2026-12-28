@@ -443,6 +443,30 @@ def test_public_sandbox_does_not_require_token(tmp_path):
         s.close()
 
 
+@pytest.mark.parametrize("value", ["one", "1.5", "-1", "two hops"])
+def test_a_bad_proxy_hop_count_stops_the_server_before_it_listens(tmp_path, value):
+    r = _serve(tmp_path, "--sandbox", env={"SELLABLE_TRUSTED_PROXY_HOPS": value})
+    assert r.returncode == 1
+    assert "SELLABLE_TRUSTED_PROXY_HOPS" in r.stderr and repr(value) in r.stderr
+    assert "Traceback" not in r.stderr
+    assert "Streamable HTTP on" not in r.stdout
+
+
+@pytest.mark.parametrize("value, hops", [("", 0), ("0", 0), ("1", 1), ("2", 2), (" 1 ", 1)])
+def test_a_valid_proxy_hop_count_is_read_as_written(monkeypatch, value, hops):
+    from mcp_server import http_server
+
+    monkeypatch.setenv("SELLABLE_TRUSTED_PROXY_HOPS", value)
+    assert http_server._trusted_proxy_hops() == hops
+
+
+def test_an_unset_proxy_hop_count_means_none(monkeypatch):
+    from mcp_server import http_server
+
+    monkeypatch.delenv("SELLABLE_TRUSTED_PROXY_HOPS", raising=False)
+    assert http_server._trusted_proxy_hops() == 0
+
+
 @pytest.mark.parametrize(("host", "expected"), [
     ("127.0.0.1", True),
     ("127.0.0.2", True),
@@ -544,4 +568,3 @@ def test_loopback_ipv6_starts_without_token_and_prints_bracketed_url(tmp_path):
     if not socket.has_ipv6:
         pytest.skip("IPv6 not supported by Python build")
     _start_and_check_loopback(tmp_path, "::1", socket.AF_INET6)
-
