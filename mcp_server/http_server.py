@@ -100,10 +100,21 @@ def _client_ip(peer: str, forwarded: str, hops: int) -> str:
 
 
 def _trusted_proxy_hops() -> int:
-    try:
-        return max(0, int(os.environ.get("SELLABLE_TRUSTED_PROXY_HOPS", "0") or 0))
-    except ValueError:
+    """How many proxies sit in front of the server. Unset or empty means none."""
+    raw = (os.environ.get("SELLABLE_TRUSTED_PROXY_HOPS") or "").strip()
+    if not raw:
         return 0
+    try:
+        hops = int(raw)
+    except ValueError:
+        hops = -1
+    if hops < 0:
+        # Silently reading "one" as 0 puts every visitor in one rate limit, so refuse it instead.
+        raise SystemExit(
+            f"SELLABLE_TRUSTED_PROXY_HOPS must be a whole number of proxies, not {raw!r}. "
+            "Leave it unset, or set 0, 1, 2 and so on."
+        )
+    return hops
 
 
 def _count(msg: dict[str, Any], resp: str | None) -> None:
@@ -377,6 +388,7 @@ def landing(host: str, sandbox: bool) -> str:
 
 
 def run(host: str = "127.0.0.1", port: int = 8765, sandbox: bool = False) -> None:
+    _trusted_proxy_hops()  # refuse a bad value before the port is bound
     Handler.sandbox = sandbox
     Handler.token = os.environ.get("SELLABLE_MCP_TOKEN", "")
     # Without a token, the Origin header is all that separates the user from any website they visit.
