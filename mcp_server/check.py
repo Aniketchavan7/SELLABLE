@@ -24,7 +24,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 
-from apps.api.money_types import MINOR_DIGITS
+from apps.api.gateway.currency import MINOR_DIGITS
 
 # UCP stores fetch this URL to learn what the calling agent supports. Shopify hosts it for testing.
 AGENT = "https://shopify.dev/ucp/agent-profiles/examples/2026-08-25/valid-with-capabilities.json"

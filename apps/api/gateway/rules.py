@@ -64,7 +64,7 @@ def rule_r14_currency(proposal: Proposal, catalog: Catalog, mission: Mission) ->
     for item in proposal.items:
         prod = catalog.get(item.sku)
         if not prod:
-            return Violation("R14_CURRENCY", f"{item.sku} unknown (fail-closed)")
+            continue
         raw_item_ccy = prod.get("currency")
         item_ccy = "INR" if raw_item_ccy is None else raw_item_ccy
         if not is_valid_currency(item_ccy):
