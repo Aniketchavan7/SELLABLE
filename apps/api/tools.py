@@ -340,6 +340,15 @@ async def evaluate_proposal(req: ProposalReq, *,
             upsell_cap=float(m.get("upsell_cap", 1.3)),
             expires_at=int(m.get("expires_at", 0)),
             signature=str(m.get("signature", "")),
+            max_item_price_paise=(
+                int(m["max_item_price_paise"])
+                if m.get("max_item_price_paise") is not None else None
+            ),
+            confirm_over_paise=(
+                int(m["confirm_over_paise"])
+                if m.get("confirm_over_paise") is not None else None
+            ),
+            currency=m.get("currency"),
         )
     except (TypeError, ValueError) as e:
         raise HTTPException(400, detail={
@@ -863,6 +872,46 @@ async def tool_create_order(req: CreateOrderReq,
                       "message": "the mission was revoked; approvals issued "
                                  "under it can no longer execute",
                       "retryable": False}})
+
+    # Money-boundary currency guard: both Razorpay and Stripe providers
+    # currently execute in INR paise. Refuse non-INR missions/items before
+    # consuming the approval binding or touching any provider.
+    m_snap = (mission_state.get(q["mission_id"]) or {}).get("mission") or {}
+    raw_mission_ccy = m_snap.get("currency")
+    effective_ccy = "INR" if raw_mission_ccy is None else raw_mission_ccy
+    item_ccys = {
+        "INR" if (CATALOG.get(it.get("sku") or "") or {}).get("currency") is None
+        else CATALOG[it["sku"]]["currency"]
+        for it in (q.get("items") or [])
+        if it.get("sku") in CATALOG
+    }
+    non_inr = (
+        effective_ccy if effective_ccy != "INR"
+        else next((c for c in sorted(item_ccys) if c != "INR"), None)
+    )
+    if non_inr is not None:
+        chain.append(
+            "executor",
+            "unsupported_payment_currency",
+            {"mission_id": q["mission_id"], "quote_id": req.quote_id, "currency": non_inr},
+            error_code="UNSUPPORTED_PAYMENT_CURRENCY",
+            review_state="blocked",
+        )
+        raise HTTPException(
+            422,
+            detail={
+                "ok": False,
+                "error": {
+                    "error_code": "UNSUPPORTED_PAYMENT_CURRENCY",
+                    "rule_id": "R14_CURRENCY",
+                    "message": (
+                        f"payment providers currently execute INR only; "
+                        f"currency {non_inr!r} cannot be charged as INR"
+                    ),
+                    "retryable": False,
+                },
+            },
+        )
 
     budget_cap = _binding.mission_budget_paise if _binding else None
     if budget_cap is not None:
