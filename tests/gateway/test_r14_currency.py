@@ -239,3 +239,169 @@ def test_non_inr_mission_is_refused_at_money_boundary_without_calling_provider(m
     err = o_res.json()["detail"]["error"]
     assert err["error_code"] == "UNSUPPORTED_PAYMENT_CURRENCY"
     assert err["rule_id"] == "R14_CURRENCY"
+
+
+def test_xcg_is_supported_iso_4217_currency():
+    from apps.api.money_types import is_valid_currency
+
+    assert is_valid_currency("XCG") is True
+    assert currency_minor_digits("XCG") == 2
+    assert Money(100, "XCG").currency == "XCG"
+
+
+def test_confirm_over_paise_mission_stays_refused_on_http_submit_proposal():
+    import os
+
+    from fastapi.testclient import TestClient
+
+    from apps.api import tools
+    from apps.api.main import app
+
+    sku = next(iter(tools.CATALOG))
+    item_price = tools.CATALOG[sku]["price_paise"]
+    item_cat = tools.CATALOG[sku]["category"]
+    assert item_price > 100
+
+    mission_obj = Mission(
+        mission_id="MSN-CONFIRM-OVER-HTTP-143",
+        intent="Buy above confirm_over_paise",
+        budget_paise=item_price * 2,
+        allowed_categories=(item_cat,),
+        forbidden_categories=(),
+        upsell_cap=1.0,
+        expires_at=4102444800,
+        confirm_over_paise=100,  # ₹1 threshold, basket is strictly above it
+    )
+    hmac_key = os.environ["MISSION_HMAC_KEY"].encode()
+    sig = hmac.new(
+        hmac_key, canonical_json(signed_fields(mission_obj)).encode(), hashlib.sha256
+    ).hexdigest()
+    mission_dict = {
+        "mission_id": mission_obj.mission_id,
+        "intent": mission_obj.intent,
+        "budget_paise": mission_obj.budget_paise,
+        "allowed_categories": list(mission_obj.allowed_categories),
+        "forbidden_categories": list(mission_obj.forbidden_categories),
+        "upsell_cap": mission_obj.upsell_cap,
+        "expires_at": mission_obj.expires_at,
+        "confirm_over_paise": mission_obj.confirm_over_paise,
+        "signature": sig,
+    }
+
+    client = TestClient(app)
+    res = client.post(
+        "/tools/submit_proposal",
+        json={"mission": mission_dict, "items": [{"sku": sku, "qty": 1}], "justification": "confirm test"},
+        headers={"X-API-Key": "test_app_api_key"},
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()["data"]
+    assert data["decision"] == "REJECT", data
+    assert data["rule_id"] == "R9_SIGNATURE", data
+
+
+def test_usd_approval_refused_after_restart_and_catalog_item_removal(monkeypatch):
+    import os
+
+    from fastapi.testclient import TestClient
+
+    from apps.api import execution_provider as ep
+    from apps.api import tools
+    from apps.api.main import app
+    from tests.hardening.test_hardening import _hmac_cart, _hmac_intent
+
+    usd_sku = "TEST-USD-RESTART-REMOVED-143"
+    monkeypatch.setitem(
+        tools.CATALOG,
+        usd_sku,
+        {
+            "sku": usd_sku,
+            "name": "Ephemeral USD Book",
+            "category": "books",
+            "price_paise": 2500,
+            "currency": "USD",
+            "floor_paise": 1000,
+            "ceiling_paise": 5000,
+            "in_stock": True,
+        },
+    )
+
+    class FailIfCalledProvider:
+        name = ep.SIMULATED
+
+        def create_order(self, **kw):
+            raise AssertionError("non-INR approval must never reach payment provider")
+
+        def find_order_by_correlation(self, **kw):
+            raise AssertionError("non-INR approval must never reach payment provider")
+
+    monkeypatch.setattr(ep, "get_provider", lambda: FailIfCalledProvider())
+
+    mission_obj = Mission(
+        mission_id="MSN-USD-RESTART-143",
+        intent="Buy USD book then restart",
+        budget_paise=10000,
+        allowed_categories=("books",),
+        forbidden_categories=(),
+        upsell_cap=1.0,
+        expires_at=4102444800,
+        currency="USD",
+    )
+    hmac_key = os.environ["MISSION_HMAC_KEY"].encode()
+    sig = hmac.new(
+        hmac_key, canonical_json(signed_fields(mission_obj)).encode(), hashlib.sha256
+    ).hexdigest()
+    mission_dict = {
+        "mission_id": mission_obj.mission_id,
+        "intent": mission_obj.intent,
+        "budget_paise": mission_obj.budget_paise,
+        "allowed_categories": list(mission_obj.allowed_categories),
+        "forbidden_categories": list(mission_obj.forbidden_categories),
+        "upsell_cap": mission_obj.upsell_cap,
+        "expires_at": mission_obj.expires_at,
+        "currency": mission_obj.currency,
+        "signature": sig,
+    }
+
+    client = TestClient(app)
+    headers = {"X-API-Key": "test_app_api_key"}
+
+    q_res = client.post(
+        "/tools/quote",
+        json={"mission_id": mission_dict["mission_id"], "items": [{"sku": usd_sku, "qty": 1}]},
+        headers=headers,
+    )
+    assert q_res.status_code == 200, q_res.text
+    quote_id = q_res.json()["quote_id"]
+    total_paise = q_res.json()["total_paise"]
+
+    p_res = client.post(
+        "/tools/submit_proposal",
+        json={"mission": mission_dict, "items": [{"sku": usd_sku, "qty": 1}], "justification": "USD restart test"},
+        headers=headers,
+    )
+    assert p_res.status_code == 200, p_res.text
+    p_body = p_res.json()
+    assert p_body["data"]["decision"] == "APPROVE", p_body
+    ph = p_body["data"]["proposal_hash"]
+
+    # Simulate server restart (empty in-memory mission_state) AND item removed from catalog.
+    tools.mission_state.pop(mission_obj.mission_id, None)
+    tools.CATALOG.pop(usd_sku, None)
+
+    o_res = client.post(
+        "/tools/create_order",
+        json={
+            "quote_id": quote_id,
+            "proposal_hash": ph,
+            "approve_seq": p_body["seq"],
+            "intent_mandate": _hmac_intent(mission_obj.mission_id, mission_obj.budget_paise),
+            "cart_mandate": _hmac_cart(mission_obj.mission_id, ph, total_paise),
+        },
+        headers={**headers, "X-Idempotency-Key": "idem-usd-restart-removed-143"},
+    )
+    assert o_res.status_code == 422, o_res.text
+    err = o_res.json()["detail"]["error"]
+    assert err["error_code"] == "UNSUPPORTED_PAYMENT_CURRENCY"
+    assert err["rule_id"] == "R14_CURRENCY"
+

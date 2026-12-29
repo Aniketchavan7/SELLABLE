@@ -52,7 +52,7 @@ def rule_r14_currency(proposal: Proposal, catalog: Catalog, mission: Mission) ->
     An absent currency on a mission or catalog item defaults to INR.
     Unknown or non-uppercase currency codes fail closed.
     """
-    from ..money_types import is_valid_currency
+    from .currency import is_valid_currency
 
     mission_ccy = "INR" if mission.currency is None else mission.currency
     if not is_valid_currency(mission_ccy):
