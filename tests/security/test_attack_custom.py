@@ -303,6 +303,7 @@ def test_every_unauthenticated_mutating_route_is_accounted_for():
         "/agent/run_full_mission": "cockpit mission scene; rate-limited",
         "/demo/kill-switch": "double-gated on CHAOS_ENABLED and test credentials",
         "/webhook": "HMAC-verified, fail-closed when the secret is unset",
+        "/webhook/stripe": "Stripe-Signature HMAC-verified on raw body, fail-closed when secret is unset; refuses livemode!=false and unknown orders",
         "/api/chaos/faults": "gated on CHAOS_ENABLED",
         "/api/chaos/faults/{fault_id}": "gated on CHAOS_ENABLED",
         "/api/chaos/reset": "gated on CHAOS_ENABLED",

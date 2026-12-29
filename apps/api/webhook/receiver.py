@@ -401,8 +401,8 @@ def _verify_stripe_signature(
     if abs(current - ts) > tolerance_seconds:
         return False
     signed_payload = f"{t_str}.".encode() + body
-    expected = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
-    return any(hmac.compare_digest(expected, sig) for sig in v1_sigs)
+    expected = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest().encode("ascii")
+    return any(hmac.compare_digest(expected, sig.encode("utf-8")) for sig in v1_sigs)
 
 
 def _persist_webhook_event(
@@ -526,8 +526,8 @@ async def stripe_webhook(
             },
         )
 
-    if event.get("livemode") is True:
-        log_line("[SECURITY] Stripe livemode webhook refused (test-mode only)")
+    if event.get("livemode") is not False:
+        log_line("[SECURITY] Stripe webhook refused: livemode must be boolean false")
         raise HTTPException(
             status_code=400,
             detail={
@@ -535,7 +535,7 @@ async def stripe_webhook(
                 "error": {
                     "error_code": "WEBHOOK_LIVEMODE_REFUSED",
                     "rule_id": None,
-                    "message": "live-mode stripe webhooks are refused; test mode only",
+                    "message": "stripe webhooks require livemode=false; live or unspecified events are refused",
                     "retryable": False,
                 },
             },
@@ -575,17 +575,19 @@ async def stripe_webhook(
     if event_name == "charge.refunded":
         order_id = str(obj.get("payment_intent") or "").strip()
         payment_id = str(obj.get("id") or "").strip()
-        charge_amount = int(obj.get("amount") or 0)
-        amount = int(obj.get("amount_refunded") or 0)
+        charge_amount = int(obj["amount"]) if obj.get("amount") is not None else 0
+        amount = int(obj["amount_refunded"]) if obj.get("amount_refunded") is not None else 0
     else:
         order_id = str(obj.get("id") or "").strip()
         payment_id = order_id
         if event_name == "payment_intent.succeeded":
-            amount = int(obj.get("amount_received") or obj.get("amount") or 0)
+            raw_amt = obj.get("amount_received") if obj.get("amount_received") is not None else obj.get("amount")
+            amount = int(raw_amt) if raw_amt is not None else 0
         elif event_name == "payment_intent.amount_capturable_updated":
-            amount = int(obj.get("amount_capturable") or obj.get("amount") or 0)
+            raw_amt = obj.get("amount_capturable") if obj.get("amount_capturable") is not None else obj.get("amount")
+            amount = int(raw_amt) if raw_amt is not None else 0
         else:
-            amount = int(obj.get("amount") or 0)
+            amount = int(obj["amount"]) if obj.get("amount") is not None else 0
         charge_amount = amount
 
     # Never create unknown orders from inbound webhooks.
@@ -612,14 +614,48 @@ async def stripe_webhook(
         }
 
     expected_amount = int(order["amount_paise"])
+    current_order_status = str(order["status"] or "created")
+
     is_partial_or_mismatch_refund = (
         event_name == "charge.refunded"
         and (amount <= 0 or amount != charge_amount or amount != expected_amount)
+    )
+    is_full_valid_refund = (
+        event_name == "charge.refunded" and not is_partial_or_mismatch_refund
     )
     is_capture_mismatch = (
         event_name == "payment_intent.succeeded"
         and amount != expected_amount
     )
+
+    # Durable state transition rules grounded in the `orders` table (survives restarts):
+    # - `refunded` is final: no late event (capture, authorization, or partial refund)
+    #   may overwrite it or raise a false reconciliation alert.
+    # - `NEEDS_RECONCILIATION` transitions ONLY to `refunded` on a full valid refund;
+    #   any other late event keeps the order parked in `NEEDS_RECONCILIATION`.
+    if current_order_status == "refunded":
+        _persist_webhook_event(event_id, event_name, order_id, payment_id, amount, "ignored")
+        _mark_event_applied(event_id)
+        return {
+            "status": "ok",
+            "event_id": event_id,
+            "event": event_name,
+            "order_id": order_id,
+            "order_status": "refunded",
+            "processing_state": APPLIED,
+        }
+
+    if current_order_status == "NEEDS_RECONCILIATION" and not is_full_valid_refund:
+        _persist_webhook_event(event_id, event_name, order_id, payment_id, amount, "NEEDS_RECONCILIATION")
+        _mark_event_applied(event_id)
+        return {
+            "status": "ok",
+            "event_id": event_id,
+            "event": event_name,
+            "order_id": order_id,
+            "order_status": "NEEDS_RECONCILIATION",
+            "processing_state": APPLIED,
+        }
 
     persisted_status = (
         "NEEDS_RECONCILIATION"
@@ -680,13 +716,14 @@ async def stripe_webhook(
             "processing_state": APPLIED,
         }
 
-    # Advance in-memory payment ledger using the same monotonic hierarchy as Razorpay.
+    # Advance in-memory payment ledger and durable order status monotonically
+    # using the DB status as authority (so restarts cannot regress state).
     first_event = order_id not in payment_ledger
     if first_event:
         payment_ledger[order_id] = {
             "order_id": order_id,
             "payment_id": payment_id,
-            "status": target_status,
+            "status": current_order_status if current_order_status in STATUS_RANK else target_status,
             "amount_paise": amount,
             "events": [],
             "last_event_id": event_id,
@@ -702,9 +739,13 @@ async def stripe_webhook(
         "ts": datetime.datetime.now().isoformat(),
     })
     new_rank = STATUS_RANK.get(target_status, -1)
-    old_rank = STATUS_RANK.get(entry["status"], -1)
-    advanced = first_event or new_rank > old_rank
-    if new_rank > old_rank:
+    db_rank = STATUS_RANK.get(current_order_status, -1)
+    ledger_rank = STATUS_RANK.get(entry["status"], -1)
+    effective_rank = max(db_rank, ledger_rank)
+    advanced = (current_order_status == "NEEDS_RECONCILIATION" and is_full_valid_refund) or (
+        new_rank > effective_rank
+    )
+    if advanced:
         entry["status"] = target_status
         entry["amount_paise"] = amount
         entry["last_event_id"] = event_id

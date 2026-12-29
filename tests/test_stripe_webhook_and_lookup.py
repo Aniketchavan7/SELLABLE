@@ -84,11 +84,153 @@ def test_stripe_webhook_fails_closed_on_missing_secret_bad_sig_and_livemode(monk
     assert r.status_code == 400
     assert r.json()["detail"]["error"]["error_code"] == "WEBHOOK_BAD_SIGNATURE"
 
-    # livemode: true -> 400 refused even with valid signature
-    live_event = {**event, "id": "evt_live_1", "livemode": True}
-    r = _post_stripe_event(client, live_event)
+    # Non-ASCII signature must return False / 400, never 500
+    from apps.api.webhook import receiver
+
+    non_ascii_sig = f"t={int(time.time())},v1=caf\u00e9"
+    assert receiver._verify_stripe_signature(json.dumps(event).encode(), non_ascii_sig, FAKE_WEBHOOK_SECRET) is False
+    r = client.post(
+        "/webhook/stripe",
+        content=json.dumps(event).encode(),
+        headers={b"Stripe-Signature": non_ascii_sig.encode("latin-1"), b"Content-Type": b"application/json"},
+    )
     assert r.status_code == 400
-    assert r.json()["detail"]["error"]["error_code"] == "WEBHOOK_LIVEMODE_REFUSED"
+    assert r.json()["detail"]["error"]["error_code"] == "WEBHOOK_BAD_SIGNATURE"
+
+    # livemode must be strictly boolean false (True, "true", or missing are all refused with 400)
+    for bad_live in (
+        {**event, "id": "evt_live_1", "livemode": True},
+        {**event, "id": "evt_live_2", "livemode": "true"},
+        {k: v for k, v in event.items() if k != "livemode"},
+    ):
+        r = _post_stripe_event(client, bad_live)
+        assert r.status_code == 400
+        assert r.json()["detail"]["error"]["error_code"] == "WEBHOOK_LIVEMODE_REFUSED"
+
+
+def test_stripe_webhook_out_of_order_and_zero_amount_received(monkeypatch):
+    """Verify DB-backed transition rules under out-of-order Stripe delivery."""
+    from apps.api.main import app
+
+    monkeypatch.setenv("STRIPE_WEBHOOK_SECRET", FAKE_WEBHOOK_SECRET)
+    client = TestClient(app)
+
+    # Row 1: partial refund of 400, then late capture of 1000 -> stays NEEDS_RECONCILIATION
+    _insert_order("pi_ooo_1", 1000, status="created")
+    r1 = _post_stripe_event(
+        client,
+        {
+            "id": "evt_ooo_1a",
+            "type": "charge.refunded",
+            "livemode": False,
+            "data": {"object": {"id": "ch_ooo_1", "payment_intent": "pi_ooo_1", "amount": 1000, "amount_refunded": 400}},
+        },
+    )
+    assert r1.status_code == 200
+    assert store.query_one("SELECT status FROM orders WHERE order_id = ?", ("pi_ooo_1",))["status"] == "NEEDS_RECONCILIATION"
+
+    r2 = _post_stripe_event(
+        client,
+        {
+            "id": "evt_ooo_1b",
+            "type": "payment_intent.succeeded",
+            "livemode": False,
+            "data": {"object": {"id": "pi_ooo_1", "amount": 1000, "amount_received": 1000}},
+        },
+    )
+    assert r2.status_code == 200
+    assert store.query_one("SELECT status FROM orders WHERE order_id = ?", ("pi_ooo_1",))["status"] == "NEEDS_RECONCILIATION"
+
+    # Row 2: capture of 900 (mismatch), then late authorization of 1000 -> stays NEEDS_RECONCILIATION
+    _insert_order("pi_ooo_2", 1000, status="created")
+    _post_stripe_event(
+        client,
+        {
+            "id": "evt_ooo_2a",
+            "type": "payment_intent.succeeded",
+            "livemode": False,
+            "data": {"object": {"id": "pi_ooo_2", "amount": 900, "amount_received": 900}},
+        },
+    )
+    assert store.query_one("SELECT status FROM orders WHERE order_id = ?", ("pi_ooo_2",))["status"] == "NEEDS_RECONCILIATION"
+    _post_stripe_event(
+        client,
+        {
+            "id": "evt_ooo_2b",
+            "type": "payment_intent.amount_capturable_updated",
+            "livemode": False,
+            "data": {"object": {"id": "pi_ooo_2", "amount": 1000, "amount_capturable": 1000}},
+        },
+    )
+    assert store.query_one("SELECT status FROM orders WHERE order_id = ?", ("pi_ooo_2",))["status"] == "NEEDS_RECONCILIATION"
+
+    # Row 3: capture 1000 -> full refund 1000 -> late partial refund 400 -> stays refunded (final)
+    _insert_order("pi_ooo_3", 1000, status="created")
+    _post_stripe_event(
+        client,
+        {
+            "id": "evt_ooo_3a",
+            "type": "payment_intent.succeeded",
+            "livemode": False,
+            "data": {"object": {"id": "pi_ooo_3", "amount": 1000, "amount_received": 1000}},
+        },
+    )
+    _post_stripe_event(
+        client,
+        {
+            "id": "evt_ooo_3b",
+            "type": "charge.refunded",
+            "livemode": False,
+            "data": {"object": {"id": "ch_ooo_3", "payment_intent": "pi_ooo_3", "amount": 1000, "amount_refunded": 1000}},
+        },
+    )
+    assert store.query_one("SELECT status FROM orders WHERE order_id = ?", ("pi_ooo_3",))["status"] == "refunded"
+    _post_stripe_event(
+        client,
+        {
+            "id": "evt_ooo_3c",
+            "type": "charge.refunded",
+            "livemode": False,
+            "data": {"object": {"id": "ch_ooo_3", "payment_intent": "pi_ooo_3", "amount": 1000, "amount_refunded": 400}},
+        },
+    )
+    assert store.query_one("SELECT status FROM orders WHERE order_id = ?", ("pi_ooo_3",))["status"] == "refunded"
+
+    # Full refund resolves NEEDS_RECONCILIATION -> refunded
+    _insert_order("pi_ooo_4", 1000, status="captured")
+    _post_stripe_event(
+        client,
+        {
+            "id": "evt_ooo_4a",
+            "type": "charge.refunded",
+            "livemode": False,
+            "data": {"object": {"id": "ch_ooo_4", "payment_intent": "pi_ooo_4", "amount": 1000, "amount_refunded": 400}},
+        },
+    )
+    assert store.query_one("SELECT status FROM orders WHERE order_id = ?", ("pi_ooo_4",))["status"] == "NEEDS_RECONCILIATION"
+    _post_stripe_event(
+        client,
+        {
+            "id": "evt_ooo_4b",
+            "type": "charge.refunded",
+            "livemode": False,
+            "data": {"object": {"id": "ch_ooo_4", "payment_intent": "pi_ooo_4", "amount": 1000, "amount_refunded": 1000}},
+        },
+    )
+    assert store.query_one("SELECT status FROM orders WHERE order_id = ?", ("pi_ooo_4",))["status"] == "refunded"
+
+    # amount_received: 0 must NOT fall back to amount (1000)
+    _insert_order("pi_zero_1", 1000, status="created")
+    _post_stripe_event(
+        client,
+        {
+            "id": "evt_zero_1",
+            "type": "payment_intent.succeeded",
+            "livemode": False,
+            "data": {"object": {"id": "pi_zero_1", "amount": 1000, "amount_received": 0}},
+        },
+    )
+    assert store.query_one("SELECT status FROM orders WHERE order_id = ?", ("pi_zero_1",))["status"] == "NEEDS_RECONCILIATION"
 
 
 def test_stripe_webhook_lifecycle_unknown_orders_and_mismatch_parking(monkeypatch):
@@ -344,22 +486,33 @@ def test_stripe_restored_database_with_600_old_intents_cannot_pay_twice(monkeypa
     mid = "h-stripe-restore"
     a = _authorize(mid, _mission(mid, 300000))
 
+    # Backdate the quote by 40 minutes before taking the DB backup so a wrong
+    # lower bound (e.g. current time or execution.created_at - 300s) misses
+    # the pre-restore payment and fails this test.
+    forty_min_ago = int(time.time()) - 40 * 60
+    store.execute(
+        "UPDATE quotes SET created_at = ? WHERE quote_id = ?",
+        (forty_min_ago, a["quote_id"]),
+    )
+
     # Snapshot the DB after quote + approval, before payment execution
     backup = sqlite3.connect(":memory:")
     with sqlite3.connect(str(store._DB_PATH)) as live:
         live.backup(backup)
 
-    # First payment succeeds and creates 1 PaymentIntent at Stripe
+    # First payment succeeds and creates 1 PaymentIntent at Stripe (also 40 min old)
     s1, first = _order(a, "rs-stripe")
     assert s1 == 200
     assert first["execution_state"] == ex.EXECUTED
     assert first["order_id"] == "pi_mem_1"
     assert fake_stripe.post_count == 1
+    fake_stripe.intents[0]["created"] = forty_min_ago
 
     # Restore DB backup AND make fake Stripe forget idempotency keys
     with sqlite3.connect(str(store._DB_PATH)) as live:
         backup.backup(live)
     fake_stripe.forget_idempotency_keys()
+    fake_stripe.get_params.clear()
     chain._chain.clear()
     chain._load_from_db()
     importlib.reload(tools)
@@ -372,4 +525,5 @@ def test_stripe_restored_database_with_600_old_intents_cannot_pay_twice(monkeypa
     assert second["order_id"] == first["order_id"]
     assert second["adopted_from_provider"] is True
     assert fake_stripe.post_count == 1, "Stripe must have only 1 PaymentIntent, never 2"
-    assert any("created[gte]" in p for p in fake_stripe.get_params)
+    assert fake_stripe.get_params
+    assert fake_stripe.get_params[-1].get("created[gte]") == forty_min_ago - 3600
