@@ -673,13 +673,6 @@ async def stripe_webhook(
             f"expected={expected_amount} charge={charge_amount} -> NEEDS_RECONCILIATION"
         )
         try:
-            store.execute(
-                "UPDATE orders SET status = ? WHERE order_id = ?",
-                ("NEEDS_RECONCILIATION", order_id),
-            )
-        except Exception as e:
-            log_line(f"[DB-WARN] failed to update order status: {e}")
-        try:
             audit_chain.append(
                 "webhook",
                 audit_event,
@@ -706,6 +699,13 @@ async def stripe_webhook(
                     },
                 },
             )
+        try:
+            store.execute(
+                "UPDATE orders SET status = ? WHERE order_id = ?",
+                ("NEEDS_RECONCILIATION", order_id),
+            )
+        except Exception as e:
+            log_line(f"[DB-WARN] failed to update order status: {e}")
         _mark_event_applied(event_id)
         return {
             "status": "ok",
@@ -715,6 +715,37 @@ async def stripe_webhook(
             "order_status": "NEEDS_RECONCILIATION",
             "processing_state": APPLIED,
         }
+
+    # Append to the audit chain BEFORE mutating payment_ledger or orders so a
+    # 503 audit failure leaves state untouched and a retry completes cleanly.
+    if target_status in ("captured", "refunded"):
+        audit_event = "payment_captured" if target_status == "captured" else "payment_refunded"
+        try:
+            audit_chain.append(
+                "webhook",
+                audit_event,
+                {
+                    "provider": "stripe_test",
+                    "order_id": order_id,
+                    "payment_id": payment_id,
+                    "amount_paise": amount,
+                    "expected_amount_paise": expected_amount,
+                    "event_id": event_id,
+                },
+            )
+        except Exception as e:
+            log_line(f"[AUDIT-FAIL] failed to append {audit_event} to chain: {e} — failing closed")
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "ok": False,
+                    "error": {
+                        "error_code": "AUDIT_APPEND_FAILED",
+                        "message": f"stripe {audit_event} not durably audited: {e}",
+                        "retryable": True,
+                    },
+                },
+            )
 
     # Advance in-memory payment ledger and durable order status monotonically
     # using the DB status as authority (so restarts cannot regress state).
@@ -762,35 +793,6 @@ async def stripe_webhook(
             )
         except Exception as e:
             log_line(f"[DB-WARN] failed to update order status: {e}")
-
-    if target_status in ("captured", "refunded"):
-        audit_event = "payment_captured" if target_status == "captured" else "payment_refunded"
-        try:
-            audit_chain.append(
-                "webhook",
-                audit_event,
-                {
-                    "provider": "stripe_test",
-                    "order_id": order_id,
-                    "payment_id": payment_id,
-                    "amount_paise": amount,
-                    "expected_amount_paise": expected_amount,
-                    "event_id": event_id,
-                },
-            )
-        except Exception as e:
-            log_line(f"[AUDIT-FAIL] failed to append {audit_event} to chain: {e} — failing closed")
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "ok": False,
-                    "error": {
-                        "error_code": "AUDIT_APPEND_FAILED",
-                        "message": f"stripe {audit_event} not durably audited: {e}",
-                        "retryable": True,
-                    },
-                },
-            )
 
     _mark_event_applied(event_id)
     return {

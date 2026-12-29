@@ -527,3 +527,102 @@ def test_stripe_restored_database_with_600_old_intents_cannot_pay_twice(monkeypa
     assert fake_stripe.post_count == 1, "Stripe must have only 1 PaymentIntent, never 2"
     assert fake_stripe.get_params
     assert fake_stripe.get_params[-1].get("created[gte]") == forty_min_ago - 3600
+
+
+def test_stripe_webhook_audit_failure_retry_writes_audit_and_updates_order(monkeypatch):
+    """If audit_chain.append raises once (503), retrying the same Stripe event
+    must still write the audit entry and update the order status cleanly.
+    """
+    from apps.api.main import app
+    from apps.api.webhook import receiver
+
+    monkeypatch.setenv("STRIPE_WEBHOOK_SECRET", FAKE_WEBHOOK_SECRET)
+    client = TestClient(app)
+
+    cases = [
+        (
+            "pi_audit_retry_mis",
+            "created",
+            {
+                "id": "evt_audit_retry_mis",
+                "type": "payment_intent.succeeded",
+                "livemode": False,
+                "data": {"object": {"id": "pi_audit_retry_mis", "amount": 900, "amount_received": 900}},
+            },
+            "NEEDS_RECONCILIATION",
+            "payment_amount_mismatch",
+        ),
+        (
+            "pi_audit_retry_part",
+            "captured",
+            {
+                "id": "evt_audit_retry_part",
+                "type": "charge.refunded",
+                "livemode": False,
+                "data": {
+                    "object": {
+                        "id": "ch_audit_retry_part",
+                        "payment_intent": "pi_audit_retry_part",
+                        "amount": 1000,
+                        "amount_refunded": 400,
+                    }
+                },
+            },
+            "NEEDS_RECONCILIATION",
+            "payment_refund_mismatch",
+        ),
+        (
+            "pi_audit_retry_full",
+            "captured",
+            {
+                "id": "evt_audit_retry_full",
+                "type": "charge.refunded",
+                "livemode": False,
+                "data": {
+                    "object": {
+                        "id": "ch_audit_retry_full",
+                        "payment_intent": "pi_audit_retry_full",
+                        "amount": 1000,
+                        "amount_refunded": 1000,
+                    }
+                },
+            },
+            "refunded",
+            "payment_refunded",
+        ),
+    ]
+
+    real_append = receiver.audit_chain.append
+    for order_id, initial_status, event, expected_status, expected_audit_event in cases:
+        _insert_order(order_id, 1000, status=initial_status)
+        attempts = {"count": 0}
+
+        before_chain_len = len(chain._chain)
+        recorded_payloads: list[dict[str, Any]] = []
+
+        def flaky_append(actor, action, payload, *args, _attempts=attempts, _rec=recorded_payloads, **kwargs):
+            _attempts["count"] += 1
+            if _attempts["count"] == 1:
+                raise RuntimeError("simulated audit disk failure")
+            _rec.append({"actor": actor, "action": action, "payload": payload})
+            return real_append(actor, action, payload, *args, **kwargs)
+
+        monkeypatch.setattr(receiver.audit_chain, "append", flaky_append)
+
+        # First try: audit append fails -> 503, order row untouched, no chain entry written
+        r1 = _post_stripe_event(client, event)
+        assert r1.status_code == 503
+        assert r1.json()["detail"]["error"]["error_code"] == "AUDIT_APPEND_FAILED"
+        assert store.query_one("SELECT status FROM orders WHERE order_id = ?", (order_id,))["status"] == initial_status
+        assert len(chain._chain) == before_chain_len
+
+        # Second try (retry of same event_id): succeeds -> 200, order updated, audit entry written
+        r2 = _post_stripe_event(client, event)
+        assert r2.status_code == 200
+        assert store.query_one("SELECT status FROM orders WHERE order_id = ?", (order_id,))["status"] == expected_status
+        assert len(chain._chain) == before_chain_len + 1
+        assert chain._chain[-1]["actor"] == "webhook"
+        assert chain._chain[-1]["action"] == expected_audit_event
+        assert len(recorded_payloads) == 1
+        assert recorded_payloads[0]["payload"]["event_id"] == event["id"]
+
