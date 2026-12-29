@@ -189,6 +189,11 @@ def _resolve() -> Config:
     db_path = _env("SELLABLE_DB_PATH") or "data/sellable.db"
 
     provider = configured_payment_provider()
+    stripe_key = _env("STRIPE_SECRET_KEY")
+    if provider == "stripe" and stripe_key:
+        from .stripe_client import validate_stripe_test_key
+
+        validate_stripe_test_key(stripe_key)
     boot_missing = tuple(
         n for n in REQUIRED_TO_BOOT if not _env(n)
     )

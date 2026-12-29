@@ -109,6 +109,7 @@ def test_create_order_creates_payment_intent_with_metadata_and_idempotency():
     assert order["id"] == "pi_test_123"
     assert order["amount"] == 149900
     assert order["currency"] == "INR"
+    assert order["status"] == "created"
     assert order["provider"] == ep.STRIPE_TEST
     assert order["notes"]["proposal_hash"] == "prop_abc"
     assert len(http.post_calls) == 1
@@ -122,7 +123,25 @@ def test_create_order_creates_payment_intent_with_metadata_and_idempotency():
     assert "metadata[_internal]" not in sent["data"]
 
 
-def test_create_order_classifies_4xx_as_definite_and_5xx_or_network_as_ambiguous():
+@pytest.mark.parametrize(
+    ("stripe_status", "expected"),
+    [
+        ("requires_payment_method", "created"),
+        ("requires_confirmation", "created"),
+        ("requires_action", "created"),
+        ("processing", "created"),
+        ("requires_capture", "authorized"),
+        ("succeeded", "captured"),
+        ("canceled", "failed"),
+    ],
+)
+def test_normalize_pi_maps_stripe_status_to_sellable_vocabulary(stripe_status, expected):
+    pi = _pi("pi_status_1", 25000, proposal_hash="p_stat", status=stripe_status)
+    normalized = ep.StripeTestProvider._normalize_pi(pi)
+    assert normalized["status"] == expected
+
+
+def test_create_order_classifies_4xx_as_definite_and_409_429_5xx_or_network_as_ambiguous():
     http_4xx = FakeHttpClient(
         post_responses=[FakeResponse(400, {"error": {"code": "parameter_invalid", "message": "bad amount"}})]
     )
@@ -132,6 +151,8 @@ def test_create_order_classifies_4xx_as_definite_and_5xx_or_network_as_ambiguous
     assert exc_4xx.value.code == "parameter_invalid"
 
     for bad in (
+        FakeResponse(409, {"error": {"code": "lock_timeout", "message": "idempotency conflict"}}),
+        FakeResponse(429, {"error": {"code": "rate_limit", "message": "too many requests"}}),
         FakeResponse(502, {"error": {"message": "bad gateway"}}),
         requests.Timeout("read timed out"),
         requests.ConnectionError("connection reset"),
@@ -167,47 +188,13 @@ def test_find_order_by_correlation_pages_and_enforces_execution_id():
     )
     assert found is not None
     assert found["id"] == "pi_exec_2"
+    assert found["status"] == "created"
     assert len(http.get_calls) == 2
     assert http.get_calls[1]["params"]["starting_after"] == "pi_exec_1"
 
 
-def test_retry_after_24h_returns_existing_payment_without_creating_second_charge():
-    existing = _pi("pi_existing", 75000, proposal_hash="prop_24h", execution_id="exec_24h")
-    http = FakeHttpClient(
-        get_responses=[FakeResponse(200, {"data": [existing], "has_more": False})],
-        post_responses=[],  # any POST would fail the test
-    )
-    provider = ep.StripeTestProvider(api_key=FAKE_TEST_KEY, http_client=http)
-
-    result = provider.create_order(
-        amount_paise=75000,
-        receipt="rcpt_24h",
-        notes={
-            "proposal_hash": "prop_24h",
-            "execution_id": "exec_24h",
-            "_first_attempt_at": time.time() - (25 * 3600),
-        },
-        idempotency_key="idem_24h",
-    )
-    assert result["id"] == "pi_existing"
-    assert len(http.get_calls) == 1
-    assert len(http.post_calls) == 0
-
-
-def test_retry_after_24h_refuses_to_create_when_lookup_unclear_or_truncated():
-    # Case 1: lookup times out -> AmbiguousRemoteOutcome, 0 POST calls
-    http_timeout = FakeHttpClient(get_responses=[requests.Timeout("lookup timed out")])
-    p1 = ep.StripeTestProvider(api_key=FAKE_TEST_KEY, http_client=http_timeout)
-    with pytest.raises(AmbiguousRemoteOutcome):
-        p1.create_order(
-            amount_paise=75000,
-            receipt="rcpt_t",
-            notes={"proposal_hash": "prop_t", "execution_id": "exec_t", "_retry_after_idempotency_window": True},
-            idempotency_key="idem_t",
-        )
-    assert len(http_timeout.post_calls) == 0
-
-    # Case 2: lookup hits max pages with has_more=True -> absence not proven -> refuse POST
+def test_find_order_by_correlation_raises_ambiguous_on_truncated_list_or_lookup_error():
+    # Truncated pagination (> _RECONCILE_MAX_PAGES with has_more=True) must NOT return None.
     pages = [
         FakeResponse(
             200,
@@ -215,31 +202,20 @@ def test_retry_after_24h_refuses_to_create_when_lookup_unclear_or_truncated():
         )
         for i in range(ep._RECONCILE_MAX_PAGES)
     ]
-    http_trunc = FakeHttpClient(get_responses=pages)
-    p2 = ep.StripeTestProvider(api_key=FAKE_TEST_KEY, http_client=http_trunc)
+    p_trunc = ep.StripeTestProvider(api_key=FAKE_TEST_KEY, http_client=FakeHttpClient(get_responses=pages))
     with pytest.raises(AmbiguousRemoteOutcome):
-        p2.create_order(
-            amount_paise=75000,
-            receipt="rcpt_trunc",
-            notes={"proposal_hash": "prop_missing", "execution_id": "exec_missing", "_retry_after_idempotency_window": True},
-            idempotency_key="idem_trunc",
-        )
-    assert len(http_trunc.post_calls) == 0
+        p_trunc.find_order_by_correlation(proposal_hash="prop_missing", amount_paise=75000, execution_id="exec_missing")
 
-    # Case 3: exhaustive lookup confirms absence -> safe to create
-    http_ok = FakeHttpClient(
-        get_responses=[FakeResponse(200, {"data": [], "has_more": False})],
-        post_responses=[FakeResponse(200, _pi("pi_fresh", 75000, proposal_hash="prop_ok", execution_id="exec_ok"))],
-    )
-    p3 = ep.StripeTestProvider(api_key=FAKE_TEST_KEY, http_client=http_ok)
-    created = p3.create_order(
-        amount_paise=75000,
-        receipt="rcpt_ok",
-        notes={"proposal_hash": "prop_ok", "execution_id": "exec_ok", "_retry_after_idempotency_window": True},
-        idempotency_key="idem_ok",
-    )
-    assert created["id"] == "pi_fresh"
-    assert len(http_ok.post_calls) == 1
+    # Any lookup error (including HTTP 429 rate limit or timeout) must raise AmbiguousRemoteOutcome,
+    # never DefiniteRemoteFailure.
+    for bad in (
+        FakeResponse(429, {"error": {"code": "rate_limit", "message": "too many requests"}}),
+        FakeResponse(503, {"error": {"message": "service unavailable"}}),
+        requests.Timeout("lookup timed out"),
+    ):
+        p_err = ep.StripeTestProvider(api_key=FAKE_TEST_KEY, http_client=FakeHttpClient(get_responses=[bad]))
+        with pytest.raises(AmbiguousRemoteOutcome):
+            p_err.find_order_by_correlation(proposal_hash="prop_t", amount_paise=75000, execution_id="exec_t")
 
 
 @pytest.mark.parametrize("bad_key", [FAKE_LIVE_KEY, FAKE_RK_LIVE_KEY, FAKE_PK_TEST_KEY, "", "sk_test_xxxxxxxx"])
@@ -253,7 +229,7 @@ def test_live_and_invalid_stripe_keys_are_refused_without_leaking_key(bad_key):
         assert bad_key[-6:] not in msg
 
 
-def test_provider_selection_defaults_to_razorpay_and_supports_stripe_config(monkeypatch):
+def test_provider_selection_defaults_to_razorpay_and_refuses_live_key_at_config_load(monkeypatch):
     monkeypatch.delenv("PAYMENT_PROVIDER", raising=False)
     monkeypatch.delenv("STRIPE_SECRET_KEY", raising=False)
     monkeypatch.setenv("RAZORPAY_KEY_ID", "rzp_test_dummy")
@@ -265,22 +241,116 @@ def test_provider_selection_defaults_to_razorpay_and_supports_stripe_config(monk
     # Selecting stripe with placeholder/no key degrades to simulated
     monkeypatch.setenv("PAYMENT_PROVIDER", "stripe")
     monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test_xxxxxxxx")
+    cfg_sim = cfg_mod.refresh()
+    assert cfg_sim.payment_provider == "stripe"
+    assert "STRIPE_SECRET_KEY" in cfg_sim.payment_missing_required
     assert ep.provider_name() == ep.SIMULATED
 
     # Selecting stripe with valid sk_test_ key returns StripeTestProvider
     monkeypatch.setenv("STRIPE_SECRET_KEY", FAKE_TEST_KEY)
+    cfg_ok = cfg_mod.refresh()
+    assert cfg_ok.payment_provider == "stripe"
+    assert "STRIPE_SECRET_KEY" not in cfg_ok.payment_missing_required
     assert isinstance(ep.get_provider(), ep.StripeTestProvider)
     assert ep.provider_name() == ep.STRIPE_TEST
     assert "Stripe test mode" in ep.mode_description()
 
-    # Live Stripe key is refused fail-closed and never echoed in the error
+    # Live Stripe key is refused at startup (config load) and never echoed in the error
     monkeypatch.setenv("STRIPE_SECRET_KEY", FAKE_LIVE_KEY)
     with pytest.raises(StripeConfigurationError) as exc:
-        ep.get_provider()
+        cfg_mod.refresh()
     assert FAKE_LIVE_KEY not in str(exc.value)
     assert FAKE_LIVE_KEY[-6:] not in str(exc.value)
 
     # Unknown PAYMENT_PROVIDER fails closed
     monkeypatch.setenv("PAYMENT_PROVIDER", "paypal")
     with pytest.raises(ValueError):
-        ep.get_provider()
+        cfg_mod.refresh()
+
+    # Restore clean config state for subsequent tests
+    monkeypatch.delenv("PAYMENT_PROVIDER", raising=False)
+    monkeypatch.delenv("STRIPE_SECRET_KEY", raising=False)
+    cfg_mod.refresh()
+
+
+def test_stripe_absence_soon_after_the_attempt_is_not_treated_as_failure(monkeypatch):
+    """StripeTestProvider must observe the same 120s quiet period as Razorpay in reconcile()."""
+    from fastapi.testclient import TestClient
+
+    from apps.api import execution as ex
+
+    http = FakeHttpClient(get_responses=[FakeResponse(200, {"data": [], "has_more": False})])
+    stripe_provider = ep.StripeTestProvider(api_key=FAKE_TEST_KEY, http_client=http)
+    monkeypatch.setattr(ep, "get_provider", lambda: stripe_provider)
+
+    from apps.api.main import app
+
+    client = TestClient(app)
+    now = int(time.time())
+    row, _ = ex.open_execution(
+        mission_id="MSN-STRIPE-QUIET-1",
+        proposal_hash="s" * 64,
+        approve_seq=920001,
+        quote_id="q-stripe-quiet",
+        amount_paise=149900,
+        currency="INR",
+        idempotency_key="idem-stripe-quiet-1",
+        provider=ep.STRIPE_TEST,
+        now_ts=now,
+    )
+    eid = row["execution_id"]
+    ex.transition(eid, ex.EXECUTION_PENDING, now_ts=now)
+    ex.transition(eid, ex.REMOTE_ATTEMPTED, now_ts=now)
+    ex.transition(eid, ex.RECONCILIATION_REQUIRED, now_ts=now, last_error="response lost")
+
+    r = client.post(f"/executions/{eid}/reconcile", headers={"X-API-Key": "test_app_api_key"})
+
+    assert r.status_code == 202, r.text
+    err = r.json()["detail"]["error"]
+    assert err["error_code"] == "ABSENCE_NOT_YET_CONCLUSIVE"
+    assert err["retryable"] is True
+    assert err["retry_after_seconds"] > 0
+    assert ex.get(eid)["state"] == ex.RECONCILIATION_REQUIRED
+
+
+def test_stripe_truncated_list_keeps_execution_open_in_reconcile(monkeypatch):
+    """If Stripe's list hits _RECONCILE_MAX_PAGES with has_more=True, reconcile() keeps execution open."""
+    from fastapi.testclient import TestClient
+
+    from apps.api import execution as ex
+
+    pages = [
+        FakeResponse(
+            200,
+            {"data": [_pi(f"pi_other_{i}", 1000, proposal_hash="other", execution_id=f"e_{i}")], "has_more": True},
+        )
+        for i in range(ep._RECONCILE_MAX_PAGES)
+    ]
+    stripe_provider = ep.StripeTestProvider(api_key=FAKE_TEST_KEY, http_client=FakeHttpClient(get_responses=pages))
+    monkeypatch.setattr(ep, "get_provider", lambda: stripe_provider)
+
+    from apps.api.main import app
+
+    client = TestClient(app)
+    old = int(time.time()) - ep.ABSENCE_QUIET_PERIOD_SECONDS - 60
+    row, _ = ex.open_execution(
+        mission_id="MSN-STRIPE-TRUNC-1",
+        proposal_hash="t" * 64,
+        approve_seq=920002,
+        quote_id="q-stripe-trunc",
+        amount_paise=149900,
+        currency="INR",
+        idempotency_key="idem-stripe-trunc-1",
+        provider=ep.STRIPE_TEST,
+        now_ts=old,
+    )
+    eid = row["execution_id"]
+    ex.transition(eid, ex.EXECUTION_PENDING, now_ts=old)
+    ex.transition(eid, ex.REMOTE_ATTEMPTED, now_ts=old)
+    ex.transition(eid, ex.RECONCILIATION_REQUIRED, now_ts=old, last_error="response lost")
+
+    r = client.post(f"/executions/{eid}/reconcile", headers={"X-API-Key": "test_app_api_key"})
+
+    assert r.status_code == 503, r.text
+    assert r.json()["detail"]["error"]["error_code"] == "RECONCILE_UNAVAILABLE"
+    assert ex.get(eid)["state"] == ex.RECONCILIATION_REQUIRED

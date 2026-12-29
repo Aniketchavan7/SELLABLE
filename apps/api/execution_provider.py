@@ -297,7 +297,20 @@ class SimulatedProvider:
 
 
 STRIPE_TEST = "stripe_test"
-STRIPE_IDEMPOTENCY_WINDOW_SECONDS = 24 * 3600
+
+# Map Stripe PaymentIntent statuses to SELLABLE's order/webhook vocabulary
+# (created, authorized, captured, refunded, failed). A newly created
+# PaymentIntent starts in `requires_payment_method`, which corresponds to
+# `created` in SELLABLE's orders table.
+_STRIPE_STATUS_MAP: dict[str, str] = {
+    "requires_payment_method": "created",
+    "requires_confirmation": "created",
+    "requires_action": "created",
+    "processing": "created",
+    "requires_capture": "authorized",
+    "succeeded": "captured",
+    "canceled": "failed",
+}
 
 
 def stripe_credentials_present() -> bool:
@@ -321,8 +334,10 @@ class StripeTestProvider:
 
     Creates PaymentIntents on api.stripe.com in test mode (`sk_test_` only)
     with correlation metadata (`proposal_hash`, `execution_id`, `quote_id`,
-    `receipt`) and enforces safe post-24h retry lookup so an expired Stripe
-    idempotency key never causes a second charge.
+    `receipt`). `find_order_by_correlation` fails closed with
+    `AmbiguousRemoteOutcome` if pagination is truncated or lookup fails so
+    neither `reconcile()` nor pre-create correlation checks ever treat an
+    incomplete read as proof of absence.
     """
 
     name = STRIPE_TEST
@@ -337,32 +352,88 @@ class StripeTestProvider:
     @staticmethod
     def _normalize_pi(pi: dict[str, Any]) -> dict[str, Any]:
         meta = dict(pi.get("metadata") or {})
+        raw_status = str(pi.get("status") or "").strip().lower()
+        status = _STRIPE_STATUS_MAP.get(raw_status, "created")
         return {
             "id": pi["id"],
             "entity": "payment_intent",
             "amount": int(pi["amount"]),
             "currency": str(pi.get("currency") or "inr").upper(),
             "receipt": str(meta.get("receipt", "")),
-            "status": str(pi.get("status") or "created"),
+            "status": status,
             "notes": meta,
             "created_at": int(pi.get("created") or time.time()),
             "provider": STRIPE_TEST,
         }
 
-    def _lookup_with_completeness(
-        self,
-        *,
-        proposal_hash: str,
-        amount_paise: int,
-        execution_id: str | None = None,
-        quote_id: str | None = None,
-    ) -> tuple[dict[str, Any] | None, bool]:
-        """Page `/v1/payment_intents` and return `(match, exhaustive)`.
+    def create_order(self, *, amount_paise: int, receipt: str,
+                     notes: dict[str, Any],
+                     idempotency_key: str) -> dict[str, Any]:
+        from . import stripe_client as sc
 
-        `exhaustive` is True only when every page up to the end of the list
-        was inspected (`has_more` is False). If pagination stops early because
-        `_RECONCILE_MAX_PAGES` was reached, `exhaustive` is False so a post-24h
-        retry knows absence is NOT proven.
+        # Validate credentials upfront before any fault simulation or HTTP call.
+        sc.validate_stripe_test_key(
+            self._api_key if self._api_key is not None
+            else os.environ.get("STRIPE_SECRET_KEY", "")
+        )
+
+        fault = str(notes.get("_fault") or "").strip()
+        clean_notes = {k: v for k, v in notes.items() if not k.startswith("_")}
+
+        if fault == "remote_lost":
+            raise AmbiguousRemoteOutcome(
+                "simulated connection reset before the request was dispatched "
+                "to api.stripe.com", dispatched=False)
+        if fault == "remote_reject":
+            raise DefiniteRemoteFailure(
+                "invalid_request_error",
+                "simulated definitive provider rejection (no request sent)")
+
+        try:
+            created = sc.create_payment_intent(
+                amount_paise=amount_paise,
+                receipt=receipt,
+                metadata=clean_notes,
+                idempotency_key=idempotency_key,
+                api_key=self._api_key,
+                http_client=self._http_client,
+            )
+            if fault == "remote_timeout":
+                raise AmbiguousRemoteOutcome(
+                    "simulated loss of Stripe's response after the "
+                    "PaymentIntent request was dispatched; the payment may "
+                    "exist at Stripe"
+                )
+            return self._normalize_pi(created)
+        except sc.StripeAPIError as exc:
+            if 400 <= exc.status_code < 500 and exc.status_code not in (409, 429):
+                raise DefiniteRemoteFailure(
+                    exc.code or f"HTTP_{exc.status_code}", str(exc)) from exc
+            raise AmbiguousRemoteOutcome(
+                f"stripe returned HTTP {exc.status_code}; "
+                "payment intent may or may not exist"
+            ) from exc
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            raise AmbiguousRemoteOutcome(
+                f"{type(exc).__name__}: request may have reached Stripe"
+            ) from exc
+        except ValueError as exc:
+            if isinstance(exc, sc.StripeConfigurationError):
+                raise
+            raise AmbiguousRemoteOutcome(
+                f"unparseable Stripe response: {exc}"
+            ) from exc
+
+    def find_order_by_correlation(self, *, proposal_hash: str,
+                                  amount_paise: int,
+                                  execution_id: str | None = None,
+                                  quote_id: str | None = None
+                                  ) -> dict[str, Any] | None:
+        """Authoritative reconciliation read over `/v1/payment_intents`.
+
+        Raises `AmbiguousRemoteOutcome` if the list is truncated at
+        `_RECONCILE_MAX_PAGES` or if Stripe returns any API/network/parse
+        error — an incomplete or failed lookup is never evidence of absence.
         """
         from . import stripe_client as sc
 
@@ -396,7 +467,7 @@ class StripeTestProvider:
                         execution_id=execution_id,
                         quote_id=quote_id,
                     ):
-                        return self._normalize_pi(item), True
+                        return self._normalize_pi(item)
                 has_more = bool(data.get("has_more"))
                 if not has_more or not items:
                     exhaustive = True
@@ -406,9 +477,6 @@ class StripeTestProvider:
                     break
                 starting_after = str(last_id)
         except sc.StripeAPIError as exc:
-            if 400 <= exc.status_code < 500:
-                raise DefiniteRemoteFailure(
-                    exc.code or f"HTTP_{exc.status_code}", str(exc)) from exc
             raise AmbiguousRemoteOutcome(
                 f"stripe returned HTTP {exc.status_code} during lookup; "
                 "payment state is unclear"
@@ -423,114 +491,13 @@ class StripeTestProvider:
             raise AmbiguousRemoteOutcome(
                 f"unparseable Stripe lookup response: {exc}"
             ) from exc
-        return None, exhaustive
 
-    def _is_retry_past_idempotency_window(self, notes: dict[str, Any]) -> bool:
-        if notes.get("_retry_after_idempotency_window"):
-            return True
-        first_attempt = notes.get("_first_attempt_at")
-        if first_attempt is None:
-            return False
-        try:
-            age = time.time() - float(first_attempt)
-        except (TypeError, ValueError):
-            return True  # fail closed: if timestamp is unreadable, look up first
-        return age >= STRIPE_IDEMPOTENCY_WINDOW_SECONDS
-
-    def create_order(self, *, amount_paise: int, receipt: str,
-                     notes: dict[str, Any],
-                     idempotency_key: str) -> dict[str, Any]:
-        from . import stripe_client as sc
-
-        # Validate credentials upfront before any fault simulation or HTTP call.
-        sc.validate_stripe_test_key(
-            self._api_key if self._api_key is not None
-            else os.environ.get("STRIPE_SECRET_KEY", "")
-        )
-
-        fault = str(notes.get("_fault") or "").strip()
-        clean_notes = {k: v for k, v in notes.items() if not k.startswith("_")}
-
-        if fault == "remote_lost":
+        if not exhaustive:
             raise AmbiguousRemoteOutcome(
-                "simulated connection reset before the request was dispatched "
-                "to api.stripe.com", dispatched=False)
-        if fault == "remote_reject":
-            raise DefiniteRemoteFailure(
-                "invalid_request_error",
-                "simulated definitive provider rejection (no request sent)")
-
-        # Stripe may drop idempotency keys after 24 hours. A retry past that
-        # window must look up the PaymentIntent first and must NEVER create a
-        # new one unless absence is definitively proven.
-        if self._is_retry_past_idempotency_window(notes):
-            proposal_hash = str(clean_notes.get("proposal_hash") or "")
-            if not proposal_hash:
-                raise AmbiguousRemoteOutcome(
-                    "cannot safely retry Stripe payment after 24h idempotency "
-                    "window without proposal_hash correlation metadata"
-                )
-            existing, exhaustive = self._lookup_with_completeness(
-                proposal_hash=proposal_hash,
-                amount_paise=amount_paise,
-                execution_id=clean_notes.get("execution_id"),
-                quote_id=clean_notes.get("quote_id"),
+                "Stripe PaymentIntent lookup was truncated after max pages; "
+                "payment state is unclear"
             )
-            if existing is not None:
-                return existing
-            if not exhaustive:
-                raise AmbiguousRemoteOutcome(
-                    "Stripe PaymentIntent lookup was truncated after 24h "
-                    "idempotency window; refusing to create a second charge"
-                )
-
-        try:
-            created = sc.create_payment_intent(
-                amount_paise=amount_paise,
-                receipt=receipt,
-                metadata=clean_notes,
-                idempotency_key=idempotency_key,
-                api_key=self._api_key,
-                http_client=self._http_client,
-            )
-            if fault == "remote_timeout":
-                raise AmbiguousRemoteOutcome(
-                    "simulated loss of Stripe's response after the "
-                    "PaymentIntent request was dispatched; the payment may "
-                    "exist at Stripe"
-                )
-            return self._normalize_pi(created)
-        except sc.StripeAPIError as exc:
-            if 400 <= exc.status_code < 500 and exc.status_code != 409:
-                raise DefiniteRemoteFailure(
-                    exc.code or f"HTTP_{exc.status_code}", str(exc)) from exc
-            raise AmbiguousRemoteOutcome(
-                f"stripe returned HTTP {exc.status_code}; "
-                "payment intent may or may not exist"
-            ) from exc
-        except (requests.Timeout, requests.ConnectionError) as exc:
-            raise AmbiguousRemoteOutcome(
-                f"{type(exc).__name__}: request may have reached Stripe"
-            ) from exc
-        except ValueError as exc:
-            if isinstance(exc, sc.StripeConfigurationError):
-                raise
-            raise AmbiguousRemoteOutcome(
-                f"unparseable Stripe response: {exc}"
-            ) from exc
-
-    def find_order_by_correlation(self, *, proposal_hash: str,
-                                  amount_paise: int,
-                                  execution_id: str | None = None,
-                                  quote_id: str | None = None
-                                  ) -> dict[str, Any] | None:
-        match, _ = self._lookup_with_completeness(
-            proposal_hash=proposal_hash,
-            amount_paise=amount_paise,
-            execution_id=execution_id,
-            quote_id=quote_id,
-        )
-        return match
+        return None
 
 
 _SIMULATED_SINGLETON = SimulatedProvider()
