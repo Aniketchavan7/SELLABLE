@@ -296,21 +296,282 @@ class SimulatedProvider:
         return None
 
 
+STRIPE_TEST = "stripe_test"
+STRIPE_IDEMPOTENCY_WINDOW_SECONDS = 24 * 3600
+
+
+def stripe_credentials_present() -> bool:
+    """True when STRIPE_SECRET_KEY is configured and passes test-mode validation.
+
+    Raises StripeConfigurationError immediately if a non-placeholder live or
+    unrecognized Stripe key is configured so live keys are never silently
+    downgraded or accepted.
+    """
+    from .stripe_client import validate_stripe_test_key
+
+    raw = os.environ.get("STRIPE_SECRET_KEY", "")
+    if not _is_real(raw):
+        return False
+    validate_stripe_test_key(raw)
+    return True
+
+
+class StripeTestProvider:
+    """Stripe test-mode provider behind the `MoneyProvider` protocol.
+
+    Creates PaymentIntents on api.stripe.com in test mode (`sk_test_` only)
+    with correlation metadata (`proposal_hash`, `execution_id`, `quote_id`,
+    `receipt`) and enforces safe post-24h retry lookup so an expired Stripe
+    idempotency key never causes a second charge.
+    """
+
+    name = STRIPE_TEST
+
+    def __init__(self, *, api_key: str | None = None,
+                 http_client: Any = None) -> None:
+        from .stripe_client import validate_stripe_test_key
+
+        self._api_key = validate_stripe_test_key(api_key) if api_key is not None else None
+        self._http_client = http_client
+
+    @staticmethod
+    def _normalize_pi(pi: dict[str, Any]) -> dict[str, Any]:
+        meta = dict(pi.get("metadata") or {})
+        return {
+            "id": pi["id"],
+            "entity": "payment_intent",
+            "amount": int(pi["amount"]),
+            "currency": str(pi.get("currency") or "inr").upper(),
+            "receipt": str(meta.get("receipt", "")),
+            "status": str(pi.get("status") or "created"),
+            "notes": meta,
+            "created_at": int(pi.get("created") or time.time()),
+            "provider": STRIPE_TEST,
+        }
+
+    def _lookup_with_completeness(
+        self,
+        *,
+        proposal_hash: str,
+        amount_paise: int,
+        execution_id: str | None = None,
+        quote_id: str | None = None,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Page `/v1/payment_intents` and return `(match, exhaustive)`.
+
+        `exhaustive` is True only when every page up to the end of the list
+        was inspected (`has_more` is False). If pagination stops early because
+        `_RECONCILE_MAX_PAGES` was reached, `exhaustive` is False so a post-24h
+        retry knows absence is NOT proven.
+        """
+        from . import stripe_client as sc
+
+        money.record("list_orders_for_reconciliation", provider=STRIPE_TEST)
+        starting_after: str | None = None
+        exhaustive = False
+        try:
+            for _ in range(_RECONCILE_MAX_PAGES):
+                data = sc.list_payment_intents(
+                    limit=_RECONCILE_PAGE_SIZE,
+                    starting_after=starting_after,
+                    api_key=self._api_key,
+                    http_client=self._http_client,
+                )
+                items = data.get("data")
+                if not isinstance(items, list):
+                    raise ValueError("Stripe list response missing 'data' list")
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    meta = item.get("metadata") or {}
+                    try:
+                        item_amount = int(item.get("amount", -1))
+                    except (TypeError, ValueError):
+                        continue
+                    if order_matches(
+                        meta,
+                        item_amount,
+                        proposal_hash=proposal_hash,
+                        amount_paise=amount_paise,
+                        execution_id=execution_id,
+                        quote_id=quote_id,
+                    ):
+                        return self._normalize_pi(item), True
+                has_more = bool(data.get("has_more"))
+                if not has_more or not items:
+                    exhaustive = True
+                    break
+                last_id = items[-1].get("id")
+                if not last_id:
+                    break
+                starting_after = str(last_id)
+        except sc.StripeAPIError as exc:
+            if 400 <= exc.status_code < 500:
+                raise DefiniteRemoteFailure(
+                    exc.code or f"HTTP_{exc.status_code}", str(exc)) from exc
+            raise AmbiguousRemoteOutcome(
+                f"stripe returned HTTP {exc.status_code} during lookup; "
+                "payment state is unclear"
+            ) from exc
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            raise AmbiguousRemoteOutcome(
+                f"{type(exc).__name__}: unable to confirm payment state at Stripe"
+            ) from exc
+        except ValueError as exc:
+            if isinstance(exc, sc.StripeConfigurationError):
+                raise
+            raise AmbiguousRemoteOutcome(
+                f"unparseable Stripe lookup response: {exc}"
+            ) from exc
+        return None, exhaustive
+
+    def _is_retry_past_idempotency_window(self, notes: dict[str, Any]) -> bool:
+        if notes.get("_retry_after_idempotency_window"):
+            return True
+        first_attempt = notes.get("_first_attempt_at")
+        if first_attempt is None:
+            return False
+        try:
+            age = time.time() - float(first_attempt)
+        except (TypeError, ValueError):
+            return True  # fail closed: if timestamp is unreadable, look up first
+        return age >= STRIPE_IDEMPOTENCY_WINDOW_SECONDS
+
+    def create_order(self, *, amount_paise: int, receipt: str,
+                     notes: dict[str, Any],
+                     idempotency_key: str) -> dict[str, Any]:
+        from . import stripe_client as sc
+
+        # Validate credentials upfront before any fault simulation or HTTP call.
+        sc.validate_stripe_test_key(
+            self._api_key if self._api_key is not None
+            else os.environ.get("STRIPE_SECRET_KEY", "")
+        )
+
+        fault = str(notes.get("_fault") or "").strip()
+        clean_notes = {k: v for k, v in notes.items() if not k.startswith("_")}
+
+        if fault == "remote_lost":
+            raise AmbiguousRemoteOutcome(
+                "simulated connection reset before the request was dispatched "
+                "to api.stripe.com", dispatched=False)
+        if fault == "remote_reject":
+            raise DefiniteRemoteFailure(
+                "invalid_request_error",
+                "simulated definitive provider rejection (no request sent)")
+
+        # Stripe may drop idempotency keys after 24 hours. A retry past that
+        # window must look up the PaymentIntent first and must NEVER create a
+        # new one unless absence is definitively proven.
+        if self._is_retry_past_idempotency_window(notes):
+            proposal_hash = str(clean_notes.get("proposal_hash") or "")
+            if not proposal_hash:
+                raise AmbiguousRemoteOutcome(
+                    "cannot safely retry Stripe payment after 24h idempotency "
+                    "window without proposal_hash correlation metadata"
+                )
+            existing, exhaustive = self._lookup_with_completeness(
+                proposal_hash=proposal_hash,
+                amount_paise=amount_paise,
+                execution_id=clean_notes.get("execution_id"),
+                quote_id=clean_notes.get("quote_id"),
+            )
+            if existing is not None:
+                return existing
+            if not exhaustive:
+                raise AmbiguousRemoteOutcome(
+                    "Stripe PaymentIntent lookup was truncated after 24h "
+                    "idempotency window; refusing to create a second charge"
+                )
+
+        try:
+            created = sc.create_payment_intent(
+                amount_paise=amount_paise,
+                receipt=receipt,
+                metadata=clean_notes,
+                idempotency_key=idempotency_key,
+                api_key=self._api_key,
+                http_client=self._http_client,
+            )
+            if fault == "remote_timeout":
+                raise AmbiguousRemoteOutcome(
+                    "simulated loss of Stripe's response after the "
+                    "PaymentIntent request was dispatched; the payment may "
+                    "exist at Stripe"
+                )
+            return self._normalize_pi(created)
+        except sc.StripeAPIError as exc:
+            if 400 <= exc.status_code < 500 and exc.status_code != 409:
+                raise DefiniteRemoteFailure(
+                    exc.code or f"HTTP_{exc.status_code}", str(exc)) from exc
+            raise AmbiguousRemoteOutcome(
+                f"stripe returned HTTP {exc.status_code}; "
+                "payment intent may or may not exist"
+            ) from exc
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            raise AmbiguousRemoteOutcome(
+                f"{type(exc).__name__}: request may have reached Stripe"
+            ) from exc
+        except ValueError as exc:
+            if isinstance(exc, sc.StripeConfigurationError):
+                raise
+            raise AmbiguousRemoteOutcome(
+                f"unparseable Stripe response: {exc}"
+            ) from exc
+
+    def find_order_by_correlation(self, *, proposal_hash: str,
+                                  amount_paise: int,
+                                  execution_id: str | None = None,
+                                  quote_id: str | None = None
+                                  ) -> dict[str, Any] | None:
+        match, _ = self._lookup_with_completeness(
+            proposal_hash=proposal_hash,
+            amount_paise=amount_paise,
+            execution_id=execution_id,
+            quote_id=quote_id,
+        )
+        return match
+
+
 _SIMULATED_SINGLETON = SimulatedProvider()
 
 
 def get_provider() -> MoneyProvider:
-    """Pick the provider from real credentials — never from a flag."""
+    """Pick the provider from configuration and real credentials.
+
+    Razorpay remains the default when PAYMENT_PROVIDER is unset. When
+    PAYMENT_PROVIDER=stripe, a live Stripe key is refused fail-closed.
+    """
+    from .config import configured_payment_provider
+
+    selected = configured_payment_provider()
+    if selected == "stripe":
+        if stripe_credentials_present():
+            return StripeTestProvider()
+        return _SIMULATED_SINGLETON
     if razorpay_credentials_present():
         return LiveRazorpayProvider()
     return _SIMULATED_SINGLETON
 
 
 def provider_name() -> str:
+    from .config import configured_payment_provider
+
+    selected = configured_payment_provider()
+    if selected == "stripe":
+        return STRIPE_TEST if stripe_credentials_present() else SIMULATED
     return LIVE_TEST if razorpay_credentials_present() else SIMULATED
 
 
 def mode_description() -> str:
+    from .config import configured_payment_provider
+
+    selected = configured_payment_provider()
+    if selected == "stripe":
+        if stripe_credentials_present():
+            return "Stripe test mode — real PaymentIntents on api.stripe.com"
+        return ("Simulated provider — no Stripe test credentials configured; "
+                "no network calls, order ids prefixed order_sim_")
     if razorpay_credentials_present():
         return "Razorpay test mode — real orders on api.razorpay.com"
     return ("Simulated provider — no Razorpay credentials configured; "
