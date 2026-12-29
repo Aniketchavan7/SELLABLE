@@ -1184,10 +1184,30 @@ def _persist_order(rp: dict, q: dict, req: "CreateOrderReq", idem: str,
 
 @router.get("/tools/check_payment/{order_id}")
 async def tool_check_payment(order_id: str):
-    """Local ledger first, Razorpay API as authority."""
+    """Local ledger first, payment provider API as authority."""
     local = orders.get(order_id)
     if not local:
         raise HTTPException(404, detail=f"order {order_id} not found")
+    if order_id.startswith("pi_"):
+        from . import execution_provider as ep
+        from . import stripe_client as sc
+
+        try:
+            pi = sc.fetch_payment_intent(order_id)
+            normalized = ep.StripeTestProvider._normalize_pi(pi)
+            stripe_status = normalized["status"]
+            stripe_paid = stripe_status == "captured"
+        except Exception:
+            stripe_status, stripe_paid = "api_error", False
+        return {
+            "order_id": order_id,
+            "amount_paise": local["amount_paise"],
+            "status": stripe_status if stripe_status != "api_error" else local["status"],
+            "local_status": local["status"],
+            "provider": ep.STRIPE_TEST,
+            "stripe_status": stripe_status,
+            "paid": stripe_paid,
+        }
     try:
         rp = rp_client.fetch_order(order_id)
         rp_status, rp_paid = rp.get("status"), rp.get("paid", False)

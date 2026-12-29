@@ -130,10 +130,35 @@ def create_payment_intent(
     return data
 
 
+def fetch_payment_intent(
+    payment_intent_id: str,
+    *,
+    api_key: str | None = None,
+    http_client: Any = None,
+) -> dict[str, Any]:
+    """GET /v1/payment_intents/{id} — fetch a single test-mode PaymentIntent."""
+    key = _resolve_key(api_key)
+    pi_id = (payment_intent_id or "").strip()
+    if not pi_id:
+        raise ValueError("payment_intent_id is required")
+
+    client = http_client or requests
+    resp = client.get(
+        f"{BASE_URL}/v1/payment_intents/{pi_id}",
+        headers={"Authorization": f"Bearer {key}"},
+        timeout=TIMEOUT_S,
+    )
+    data = _parse_json(resp)
+    if resp.status_code >= 400:
+        raise StripeAPIError(resp.status_code, data.get("error", data))
+    return data
+
+
 def list_payment_intents(
     *,
     limit: int = 100,
     starting_after: str | None = None,
+    created_gte: int | None = None,
     api_key: str | None = None,
     http_client: Any = None,
 ) -> dict[str, Any]:
@@ -142,6 +167,8 @@ def list_payment_intents(
     params: dict[str, Any] = {"limit": limit}
     if starting_after:
         params["starting_after"] = starting_after
+    if created_gte is not None:
+        params["created[gte]"] = int(created_gte)
 
     client = http_client or requests
     resp = client.get(

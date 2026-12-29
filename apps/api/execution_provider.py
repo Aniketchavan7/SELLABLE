@@ -436,6 +436,16 @@ class StripeTestProvider:
         error — an incomplete or failed lookup is never evidence of absence.
         """
         from . import stripe_client as sc
+        from .store import db as store
+
+        created_gte: int | None = None
+        if quote_id:
+            qrow = store.query_one(
+                "SELECT created_at FROM quotes WHERE quote_id = ?",
+                (quote_id,),
+            )
+            if qrow is not None and qrow.get("created_at") is not None:
+                created_gte = max(0, int(qrow["created_at"]) - 3600)
 
         money.record("list_orders_for_reconciliation", provider=STRIPE_TEST)
         starting_after: str | None = None
@@ -445,6 +455,7 @@ class StripeTestProvider:
                 data = sc.list_payment_intents(
                     limit=_RECONCILE_PAGE_SIZE,
                     starting_after=starting_after,
+                    created_gte=created_gte,
                     api_key=self._api_key,
                     http_client=self._http_client,
                 )
