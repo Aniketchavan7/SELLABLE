@@ -532,8 +532,10 @@ def _new_mission(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int:
         if major is None:
             continue
         scaled = major * scale
-        if scaled < 1 or scaled != int(scaled):
-            error(key, f"{option} must be a positive {eff_currency} amount with at most {digits} decimals")
+        if scaled < 1:
+            error(key, f"{option} must be a positive number of rupees")
+        if scaled != int(scaled):
+            error(key, f"{option} must have at most {digits} decimal places for {eff_currency}")
     if not math.isfinite(a.hours * 3600) or a.hours <= 0:
         error("hours", "--hours must be a positive number")
     if a.hours * 3600 < 1:
