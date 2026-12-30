@@ -191,22 +191,18 @@ POLICY: dict[str, Any] = {
 
 # ---- helpers ----------------------------------------------------------------------------------
 
-def _inr(paise: int) -> str:
-    rupees, fraction = divmod(abs(paise), 100)
-    # Keep the last three digits together, then group the rest in pairs.
-    digits = str(rupees)
-    prefix, grouped = digits[:-3], digits[-3:]
-    while prefix:
-        grouped = f"{prefix[-2:]},{grouped}"
-        prefix = prefix[:-2]
-    sign = "-" if paise < 0 else ""
-    return f"₹{sign}{grouped}.{fraction:02d}"
+def _inr(paise: int, currency: str | None = None) -> str:
+    from apps.api.gateway.currency import format_money
+
+    return format_money(paise, currency)
 
 
 def _product(sku: str, p: dict[str, Any], full: bool = False,
              sold: Counter[str] | None = None) -> dict[str, Any]:
+    ccy = p.get("currency")
     out = {"sku": sku, "name": p["name"], "category": p["category"],
-           "price_paise": p["price_paise"], "price": _inr(p["price_paise"]),
+           "price_paise": p["price_paise"], "price": _inr(p["price_paise"], ccy),
+           **({} if ccy is None else {"currency": ccy}),
            "rating": p.get("rating"), "stock_left": _stock_left(sku, sold)}
     if full:
         out.update({k: p[k] for k in ("description", "attributes", "compatible_with", "policies")
@@ -251,14 +247,16 @@ def _mission_view(rec: dict[str, Any]) -> dict[str, Any]:
               else "active")
     cap = rec.get("max_item_price_paise")
     confirm_over = rec.get("confirm_over_paise")
+    ccy = rec.get("currency")
     return {"mission_id": rec["mission_id"], "intent": rec["intent"], "status": status,
-            "budget": _inr(rec["budget_paise"]), "spent": _inr(spent),
-            "pending": _inr(pending), "remaining": _inr(remaining),
+            **({} if ccy is None else {"currency": ccy}),
+            "budget": _inr(rec["budget_paise"], ccy), "spent": _inr(spent, ccy),
+            "pending": _inr(pending, ccy), "remaining": _inr(remaining, ccy),
             "remaining_paise": remaining,
             "allowed_categories": rec["allowed_categories"],
             "forbidden_categories": rec["forbidden_categories"],
-            **({} if cap is None else {"max_item_price": _inr(cap)}),
-            **({} if confirm_over is None else {"confirm_over": _inr(confirm_over)}),
+            **({} if cap is None else {"max_item_price": _inr(cap, ccy)}),
+            **({} if confirm_over is None else {"confirm_over": _inr(confirm_over, ccy)}),
             "expires_in_minutes": max(0, (rec["expires_at"] - now) // 60)}
 
 
@@ -517,11 +515,12 @@ def tool_propose_purchase(mission_id: str, items: list[dict[str, Any]],
     state["proposal_ts"][mission_id] = [t for t in state["proposal_ts"][mission_id] if now - t < 600]
     store.save_gateway_state(state)
 
+    ccy = rec.get("currency")
     total = sum(CATALOG[s]["price_paise"] * q for s, q in basket)
-    lines = [{"sku": s, "qty": q, "unit": _inr(CATALOG[s]["price_paise"]),
-              "line": _inr(CATALOG[s]["price_paise"] * q)} for s, q in basket]
+    lines = [{"sku": s, "qty": q, "unit": _inr(CATALOG[s]["price_paise"], CATALOG[s].get("currency")),
+              "line": _inr(CATALOG[s]["price_paise"] * q, CATALOG[s].get("currency"))} for s, q in basket]
     out = {"decision": v.decision.value, "rule_id": v.rule_id, "reason": v.reason,
-                           "total": _inr(total), "lines": lines, "proposal_hash": v.proposal_hash}
+           "total": _inr(total, ccy), "lines": lines, "proposal_hash": v.proposal_hash}
 
     if v.decision == Decision.APPROVE:
         # Unused approvals reserve budget, so two of them can never add up past it.
@@ -535,10 +534,10 @@ def tool_propose_purchase(mission_id: str, items: list[dict[str, Any]],
                 short.append((s, q, left))
         if committed + total > rec["budget_paise"]:
             out.update(decision="REJECT", rule_id="SPEND",
-                       reason=f"{_inr(spent)} already spent and {_inr(committed - spent)} held "
+                       reason=f"{_inr(spent, ccy)} already spent and {_inr(committed - spent, ccy)} held "
                               f"by unused approvals; this basket would take the mission "
-                              f"to {_inr(committed + total)} of {_inr(rec['budget_paise'])}",
-                       hint=f"remaining budget is {_inr(rec['budget_paise'] - committed)}; "
+                              f"to {_inr(committed + total, ccy)} of {_inr(rec['budget_paise'], ccy)}",
+                       hint=f"remaining budget is {_inr(rec['budget_paise'] - committed, ccy)}; "
                             f"place or let expire the approvals you already hold")
         elif short:
             details = ", ".join(f"{s} (asked {q}, {left} left)" for s, q, left in short)
@@ -599,20 +598,21 @@ def _confirm_refusal(approval_id: str, rec: dict[str, Any], basket: list[tuple[s
     def refuse(rule_id: str, reason: str) -> dict[str, Any]:
         return {"status": "REFUSED", "rule_id": rule_id, "reason": reason}
 
+    ccy = rec.get("currency")
     if c is None:
         assert over is not None  # nothing was asked, so the threshold is why we are here
         return refuse("CONFIRM_UNAVAILABLE",
-                      f"the user must confirm baskets of {_inr(over)} or more, and this client "
+                      f"the user must confirm baskets of {_inr(over, ccy)} or more, and this client "
                       "cannot ask them (it needs MCP form elicitation over stdio)")
     shown = (approval_id, total, basket)
     if c.shown is None:
         assert over is not None
         c.shown = shown
-        lines = [f"- {q} x {CATALOG[s]['name']} ({s}): {_inr(CATALOG[s]['price_paise'] * q)}"
+        lines = [f"- {q} x {CATALOG[s]['name']} ({s}): {_inr(CATALOG[s]['price_paise'] * q, ccy)}"
                  for s, q in basket]
-        c.message = "\n".join([f"Place this order for {_inr(total)}?", *lines,
+        c.message = "\n".join([f"Place this order for {_inr(total, ccy)}?", *lines,
                                f"Mission {rec['mission_id']}: {rec['intent']}",
-                               f"You asked to confirm baskets of {_inr(over)} or more."])
+                               f"You asked to confirm baskets of {_inr(over, ccy)} or more."])
     if c.action is None:
         return refuse("CONFIRM_PENDING", "waiting for the user to confirm")
     if c.action != "accept":
@@ -663,11 +663,13 @@ def tool_place_order(approval_id: str) -> dict[str, Any]:
     approvals[approval_id] = a
     store.save_approvals(approvals)
     oid = "ord_" + secrets.token_hex(6)
+    ccy = rec.get("currency")
     order = {"order_id": oid, "mission_id": a["mission_id"], "status": "PAID",
              "provider": "simulated", "payee": MERCHANT,
              "items": [{"sku": s, "qty": q, "name": CATALOG[s]["name"],
                         "unit_paise": CATALOG[s]["price_paise"]} for s, q in basket],
-             "amount_paise": total, "amount": _inr(total),
+             "amount_paise": total, "amount": _inr(total, ccy),
+             **({} if ccy is None else {"currency": ccy}),
              "proposal_hash": a["proposal_hash"], "created_at": now}
     orders = store.orders()
     orders[oid] = order
